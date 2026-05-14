@@ -66,3 +66,24 @@ The `imu.csv` file contains timestamps, linear acceleration readings and angular
 | alpha\_y | Rotation in rad/s around the y-axis |
 | alpha\_z | Rotation in rad/s around the z-axis |
 
+## RoomPlan output (iOS 17+, LiDAR devices)
+
+When the device supports RoomPlan (`RoomCaptureSession.isSupported == true`),
+two additional files are written into the scan directory at session end:
+
+- `roomplan.usdz` — parametric room model exported by Apple's RoomPlan API.
+  Contains walls, doors, windows, openings, and oriented bounding boxes of
+  detected furniture (chair, table, sofa, storage, refrigerator, sink,
+  bathtub, toilet, oven, dishwasher, television, fireplace, stairs, washer).
+  Format: standard USDZ (zipped USD).
+
+- `roomplan.json` — same `CapturedRoom` data serialised as Codable JSON.
+  Provided for backends that prefer not to parse USD. Top-level keys:
+  `walls`, `doors`, `windows`, `openings`, `objects`, `story`, `version`.
+  Every `Surface` and `Object` carries a `transform` field (4×4 matrix,
+  column-major) **in the same coordinate frame as `odometry.csv`** — the
+  two sessions share a single ARKit world origin, so cross-referencing
+  RoomPlan objects with per-frame camera poses is direct.
+
+Both files are absent on devices without LiDAR or on iOS < 17.
+

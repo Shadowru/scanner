@@ -10,6 +10,7 @@ import Foundation
 import ARKit
 import CryptoKit
 import CoreMotion
+import RoomPlan
 
 class DatasetEncoder {
     enum Status {
@@ -20,7 +21,9 @@ class DatasetEncoder {
     private let rgbEncoder: VideoEncoder
     private let depthEncoder: DepthEncoder
     private let confidenceEncoder: ConfidenceEncoder
-    private let datasetDirectory: URL
+    // Exposed read-only so add-on encoders (e.g. RoomPlan) can write
+    // sibling files into the same dataset folder.
+    public let datasetDirectory: URL
     private let odometryEncoder: OdometryEncoder
     private let imuEncoder: IMUEncoder
     private let distortionEncoder: DistortionEncoder
@@ -207,5 +210,37 @@ class DatasetEncoder {
         }
         print("Hash: \(string)")
         return string
+    }
+}
+
+// MARK: - RoomPlan attachment
+
+extension DatasetEncoder {
+    /// Persist a finished RoomPlan capture alongside the existing dataset.
+    /// Writes two files into `datasetDirectory`:
+    ///   - `roomplan.usdz` — parametric room model (walls, doors, windows,
+    ///     furniture OBBs) for downstream USD-aware tooling.
+    ///   - `roomplan.json` — same data as Codable JSON for non-USD backends.
+    /// Safe to call multiple times (overwrites). Failures are logged and
+    /// do not raise — RoomPlan output is auxiliary to the core dataset.
+    func attachCapturedRoom(_ room: CapturedRoom) {
+        let usdzURL = datasetDirectory.appendingPathComponent("roomplan.usdz")
+        do {
+            try room.export(to: usdzURL, exportOptions: .parametric)
+            print("RoomPlan USDZ written: \(usdzURL.lastPathComponent)")
+        } catch {
+            print("RoomPlan USDZ export failed: \(error)")
+        }
+
+        let jsonURL = datasetDirectory.appendingPathComponent("roomplan.json")
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(room)
+            try data.write(to: jsonURL, options: .atomic)
+            print("RoomPlan JSON written: \(jsonURL.lastPathComponent)")
+        } catch {
+            print("RoomPlan JSON export failed: \(error)")
+        }
     }
 }

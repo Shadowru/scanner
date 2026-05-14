@@ -12,6 +12,7 @@ import Metal
 import ARKit
 import CoreData
 import CoreMotion
+import RoomPlan
 
 let FpsDividers: [Int] = [1, 2, 4, 12, 60]
 let AvailableFpsSettings: [Int] = FpsDividers.map { Int(60 / $0) }
@@ -28,7 +29,7 @@ class MetalView : UIView {
     }
 }
 
-class RecordSessionViewController : UIViewController, ARSessionDelegate {
+class RecordSessionViewController : UIViewController, ARSessionDelegate, RoomCaptureSessionDelegate {
     private var unsupported: Bool = false
     private var arConfiguration: ARWorldTrackingConfiguration?
     private let session = ARSession()
@@ -40,6 +41,10 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     private var datasetEncoder: DatasetEncoder?
     private let imuOperationQueue = OperationQueue()
     private var chosenFpsSetting: Int = 0
+    // RoomPlan runs piggybacked on the existing ARSession so frame poses
+    // and timestamps stay consistent across both pipelines.
+    private var roomCaptureSession: RoomCaptureSession?
+    private var capturedRoom: CapturedRoom?
     @IBOutlet private var rgbView: MetalView!
     @IBOutlet private var depthView: MetalView!
     @IBOutlet private var recordButton: RecordButton!
@@ -76,6 +81,10 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
     }
 
     override func viewDidDisappear(_ animated: Bool) {
+        // Stop RoomPlan first, leaving the underlying ARSession running so
+        // the encoder can finish flushing any pending frames before we pause it.
+        roomCaptureSession?.stop(pauseARSession: false)
+        roomCaptureSession = nil
         session.pause();
     }
 
@@ -96,7 +105,51 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
             unsupported = true
         } else {
             config.frameSemantics.insert(.sceneDepth)
+            // RoomPlan requires both horizontal and vertical plane detection;
+            // mesh reconstruction improves wall/floor classification.
+            config.planeDetection = [.horizontal, .vertical]
+            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+                config.sceneReconstruction = .mesh
+            }
             session.run(config)
+            startRoomCapture()
+        }
+    }
+
+    private func startRoomCapture() {
+        guard RoomCaptureSession.isSupported else {
+            print("RoomPlan not supported on this device — continuing without it.")
+            return
+        }
+        let roomSession = RoomCaptureSession(arSession: session)
+        roomSession.delegate = self
+        let roomConfig = RoomCaptureSession.Configuration()
+        roomSession.run(configuration: roomConfig)
+        self.roomCaptureSession = roomSession
+        print("RoomPlan capture started alongside ARSession.")
+    }
+
+    // MARK: - RoomCaptureSessionDelegate
+
+    func captureSession(_ session: RoomCaptureSession,
+                        didEndWith data: CapturedRoomData,
+                        error: Error?) {
+        if let error = error {
+            print("RoomCaptureSession ended with error: \(error)")
+            return
+        }
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let processed = try await RoomBuilder(options: [.beautifyObjects])
+                    .capturedRoom(from: data)
+                self.capturedRoom = processed
+                if let enc = self.datasetEncoder {
+                    enc.attachCapturedRoom(processed)
+                }
+            } catch {
+                print("RoomBuilder failed: \(error)")
+            }
         }
     }
     
@@ -177,6 +230,10 @@ class RecordSessionViewController : UIViewController, ARSessionDelegate {
         updateLabelTimer = nil
         // Stop IMU updates
         stopRawIMU()
+        // Stop RoomPlan; its delegate will asynchronously call
+        // datasetEncoder.attachCapturedRoom(...) once RoomBuilder finishes
+        // post-processing the captured data.
+        roomCaptureSession?.stop(pauseARSession: false)
         datasetEncoder?.wrapUp()
         if let encoder = datasetEncoder {
             switch encoder.status {
